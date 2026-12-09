@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from typing import Any, Optional
 
 from mcp.types import TextContent
@@ -10,6 +9,8 @@ from temporalio.client import Client
 from temporalio.api.common.v1 import Payloads
 from temporalio.api.enums.v1 import EventType, RetryState, StartChildWorkflowExecutionFailedCause, TimeoutType, WorkflowExecutionStatus
 from temporalio.api.failure.v1 import Failure
+
+from . import list_guard
 
 _FAILURE_EVENT_ATTRIBUTES = frozenset(
     {
@@ -156,6 +157,9 @@ async def describe_workflow(client: Client, args: dict) -> list[TextContent]:
 async def list_workflows(client: Client, args: dict) -> list[TextContent]:
     """List workflow executions with skip-based pagination support.
 
+    Reads the list once: it fetches up to skip + limit + 1 executions and uses
+    the extra one to tell whether there is a next page.
+
     Args:
         client: Connected Temporal client
         args: Arguments containing optional query, limit, and skip
@@ -167,16 +171,24 @@ async def list_workflows(client: Client, args: dict) -> list[TextContent]:
     limit = args.get("limit", 100)
     skip = args.get("skip", 0)
 
-    workflows = []
-    count = 0
-    total_fetched = 0
+    refusal = list_guard.check_list_query(query)
+    if refusal:
+        return [TextContent(type="text", text=json.dumps({"error": refusal, "query": query}, indent=2))]
+    cap = list_guard.max_limit()
+    if cap > 0:
+        limit = min(limit, cap)
+
+    workflows: list[dict[str, Any]] = []
+    seen = 0
+    has_more = False
 
     async for workflow in client.list_workflows(query):
-        # Skip the first 'skip' results
-        if count < skip:
-            count += 1
+        seen += 1
+        if seen <= skip:
             continue
-
+        if len(workflows) >= limit:
+            has_more = True
+            break
         workflows.append(
             {
                 "workflow_id": workflow.id,
@@ -187,23 +199,6 @@ async def list_workflows(client: Client, args: dict) -> list[TextContent]:
                 "start_time": str(workflow.start_time),
             }
         )
-        count += 1
-        total_fetched += 1
-
-        if total_fetched >= limit:
-            break
-
-    # Check if there are more results
-    has_more = False
-    try:
-        async for _ in client.list_workflows(query):
-            if count < skip + limit:
-                count += 1
-                continue
-            has_more = True
-            break
-    except Exception as e:
-        print(f"Warning: Error checking for more workflows: {e}", file=sys.stderr)
 
     result = {"workflows": workflows, "count": len(workflows), "skip": skip, "limit": limit}
 
